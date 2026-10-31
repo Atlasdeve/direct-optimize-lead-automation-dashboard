@@ -7,6 +7,19 @@ import { draftAiReply } from "@/lib/providers";
 import { classifyReply } from "@/lib/replyClassifier";
 
 const DEFAULT_LOOKBACK_DAYS = 14;
+// Inbox replies are normally short. Keep the sync lightweight even if a lead
+// sends a very large attachment, and never re-download raw source for a
+// message that has already been stored.
+const MAX_REPLY_SOURCE_BYTES = 128 * 1024;
+const MAX_NEW_REPLIES_PER_SYNC = 25;
+
+type InboxMessageMetadata = {
+  uid: number;
+  providerId: string;
+  fromEmail: string;
+  subject: string | null;
+  receivedAt: Date;
+};
 
 function imapConfigured() {
   return Boolean(process.env.IMAP_HOST && process.env.IMAP_USER && process.env.IMAP_PASS);
@@ -80,47 +93,99 @@ export async function syncInboxReplies() {
     await client.mailboxOpen("INBOX", { readOnly: true });
 
     const since = new Date(Date.now() - DEFAULT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000);
-    const uids = await client.search({ since });
+    const uids = await client.search({ since }, { uid: true });
     if (!uids || uids.length === 0) {
       await client.logout();
       return { ok: true, scanned, matched, stored, drafted, reason: "Inbox sync complete" };
     }
 
+    // First read only lightweight message metadata. The previous version asked
+    // IMAP for the complete raw source for every message in the 14-day window
+    // on every scheduled run, which could repeatedly download attachments.
+    const metadata: InboxMessageMetadata[] = [];
     for await (const message of client.fetch(uids, {
       uid: true,
       envelope: true,
-      internalDate: true,
-      source: true
-    })) {
+      internalDate: true
+    }, { uid: true })) {
       scanned += 1;
       const fromAddress = normalizeEmail(message.envelope?.from?.[0]?.address);
       if (!fromAddress) continue;
 
-      const lead = await prisma.lead.findFirst({
-        where: {
-          email: {
-            equals: fromAddress,
-            mode: "insensitive"
-          }
-        }
+      metadata.push({
+        uid: message.uid,
+        providerId: `imap:${message.uid}`,
+        fromEmail: fromAddress,
+        subject: message.envelope?.subject ?? null,
+        receivedAt: message.internalDate instanceof Date ? message.internalDate : new Date(message.internalDate ?? Date.now())
       });
-      if (!lead) continue;
-      matched += 1;
+    }
 
-      const providerId = `imap:${message.uid}`;
+    const providerIds = metadata.map((message) => message.providerId);
+    const existingReplies = providerIds.length
+      ? await prisma.inboxReply.findMany({
+        where: { providerId: { in: providerIds } },
+        select: { providerId: true }
+      })
+      : [];
+    const storedProviderIds = new Set(existingReplies.flatMap((reply) => reply.providerId ? [reply.providerId] : []));
+
+    const unknownMessages = metadata.filter((message) => !storedProviderIds.has(message.providerId));
+    const senderEmails = [...new Set(unknownMessages.map((message) => message.fromEmail))];
+    const leads = senderEmails.length
+      ? await prisma.lead.findMany({
+        where: { email: { in: senderEmails, mode: "insensitive" } }
+      })
+      : [];
+    const leadsByEmail = new Map<string, typeof leads[number]>();
+    for (const lead of leads) {
+      const email = normalizeEmail(lead.email ?? undefined);
+      if (email && !leadsByEmail.has(email)) leadsByEmail.set(email, lead);
+    }
+
+    const messagesToDownload = unknownMessages
+      .map((message) => ({ message, lead: leadsByEmail.get(message.fromEmail) }))
+      .filter((candidate): candidate is { message: InboxMessageMetadata; lead: typeof leads[number] } => Boolean(candidate.lead))
+      .slice(0, MAX_NEW_REPLIES_PER_SYNC);
+    matched = messagesToDownload.length;
+
+    if (messagesToDownload.length === 0) {
+      await client.logout();
+      return { ok: true, scanned, matched, stored, drafted, reason: "Inbox sync complete" };
+    }
+
+    const messagesByUid = new Map(messagesToDownload.map((candidate) => [candidate.message.uid, candidate]));
+    for await (const message of client.fetch(messagesToDownload.map((candidate) => candidate.message.uid), {
+      uid: true,
+      source: { maxLength: MAX_REPLY_SOURCE_BYTES }
+    }, { uid: true })) {
+      const candidate = messagesByUid.get(message.uid);
+      if (!candidate) continue;
+
+      const { lead, message: metadataMessage } = candidate;
+      const providerId = metadataMessage.providerId;
+
+      // A manual sync, cron request, and worker can overlap. Recheck just
+      // before storing so only one copy of a reply is added.
       const existing = await prisma.inboxReply.findFirst({ where: { providerId } });
       if (existing) continue;
 
-      const parsed = message.source ? await simpleParser(message.source) : null;
+      let parsed: Awaited<ReturnType<typeof simpleParser>> | null = null;
+      try {
+        parsed = message.source ? await simpleParser(message.source) : null;
+      } catch {
+        // Keep the reply record even if a malformed or truncated MIME message
+        // cannot be parsed. Its subject and sender are still useful to review.
+      }
       const body = (parsed?.text || parsed?.html || "").toString().trim();
       const reply = await prisma.inboxReply.create({
         data: {
           leadId: lead.id,
-          fromEmail: fromAddress,
-          subject: parsed?.subject ?? message.envelope?.subject ?? null,
+          fromEmail: metadataMessage.fromEmail,
+          subject: parsed?.subject ?? metadataMessage.subject,
           body: body.slice(0, 20000),
           providerId,
-          receivedAt: message.internalDate ?? new Date()
+          receivedAt: metadataMessage.receivedAt
         }
       });
       stored += 1;
@@ -141,7 +206,7 @@ export async function syncInboxReplies() {
         leadId: lead.id,
         type: "reply",
         title: "Email reply received",
-        message: `${lead.companyName} replied from ${fromAddress}. Classification: ${classification.replaceAll("_", " ")}.`,
+        message: `${lead.companyName} replied from ${metadataMessage.fromEmail}. Classification: ${classification.replaceAll("_", " ")}.`,
         actionUrl: `/leads/${lead.id}`
       });
 
