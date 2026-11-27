@@ -11,6 +11,8 @@ const publicPaths = new Set([
   "/api/auth/logout",
   "/api/auth/register",
   "/api/client/register",
+  // This server-to-server callback verifies Telnyx's signature in its handler.
+  "/api/calls/ai/webhook",
   "/privacy",
   "/terms",
   "/favicon.ico"

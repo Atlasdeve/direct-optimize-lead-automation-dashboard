@@ -3,6 +3,7 @@ import { createAppNotification } from "@/lib/appNotifications";
 import { updateCallLog } from "@/lib/callStore";
 import { prisma } from "@/lib/prisma";
 import { normalizeE164, validE164 } from "@/lib/telnyxCalling";
+import { getTelnyxWebhookPublicKey, verifyTelnyxWebhook } from "@/lib/telnyxWebhook";
 
 function decodeClientState(value?: string | null) {
   if (!value) return null;
@@ -58,7 +59,26 @@ async function transferInboundCall(data: Record<string, any>, eventType?: string
 }
 
 export async function POST(request: NextRequest) {
-  const body = await request.json().catch(() => ({}));
+  const rawBody = await request.text();
+  const signature = request.headers.get("telnyx-signature-ed25519");
+  const timestamp = request.headers.get("telnyx-timestamp");
+  if (!signature || !timestamp) return NextResponse.json({ error: "Missing Telnyx signature." }, { status: 401 });
+  let publicKey: string;
+  try {
+    publicKey = await getTelnyxWebhookPublicKey();
+  } catch (error) {
+    console.error("Telnyx webhook verification unavailable", error instanceof Error ? error.message : "Key lookup failed");
+    return NextResponse.json({ error: "Webhook verification temporarily unavailable." }, { status: 503 });
+  }
+  if (!verifyTelnyxWebhook(rawBody, signature, timestamp, publicKey)) {
+    return NextResponse.json({ error: "Invalid Telnyx signature or timestamp." }, { status: 401 });
+  }
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON." }, { status: 400 });
+  }
   const data = body?.data?.payload ?? body?.data ?? body;
   const eventType = body?.data?.event_type || data?.event_type;
   await transferInboundCall(data, eventType).catch((error) => {
